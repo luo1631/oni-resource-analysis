@@ -3,12 +3,14 @@
 param(
     [Parameter(Mandatory)] [string] $Archive,
     [string] $PackageDirectory,
-    [string] $GameUserDirectory
+    [string] $GameUserDirectory,
+    [switch] $AllowReplacement
 )
 
 $ErrorActionPreference = 'Stop'
 $legacyFiles = @('OniResourceBalance.dll', 'mod.yaml', 'mod_info.yaml', 'README.md', 'setup.cmd', 'setup.ps1')
-$packageFiles = $legacyFiles + @('LICENSE', 'NOTICE.md')
+$licensedFiles = $legacyFiles + @('LICENSE', 'NOTICE.md')
+$packageFiles = $licensedFiles + @('build-info.json')
 $archivePath = (Resolve-Path -LiteralPath $Archive).ProviderPath
 if (!$PackageDirectory) {
     $packageRoot = Join-Path $PSScriptRoot 'dist/local-package'
@@ -62,6 +64,8 @@ try {
     try {
         if ($zip.Entries.Count -eq $packageFiles.Count) {
             $archiveFiles = $packageFiles
+        } elseif ($zip.Entries.Count -eq $licensedFiles.Count) {
+            $archiveFiles = $licensedFiles
         } elseif ($zip.Entries.Count -eq $legacyFiles.Count) {
             $archiveFiles = $legacyFiles
         } else {
@@ -123,9 +127,13 @@ try {
     }
     Write-Host "安装包已解压并校验 $package"
 
-    $installArgs = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $package 'setup.ps1'))
+    $installArgs = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+        (Join-Path $PSScriptRoot 'packaging/setup.ps1'), '-PackageDirectory', $package)
     if ($GameUserDirectory) {
         $installArgs += @('-GameUserDirectory', $GameUserDirectory)
+    }
+    if ($AllowReplacement) {
+        $installArgs += '-AllowReplacement'
     }
     & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') @installArgs
     if ($LASTEXITCODE -ne 0) {
