@@ -3,151 +3,62 @@
 param(
     [Parameter(Mandatory)] [string] $Archive,
     [string] $PackageDirectory,
-    [string] $GameUserDirectory,
-    [switch] $AllowReplacement
+    [string] $GameUserDirectory
 )
 
 $ErrorActionPreference = 'Stop'
-$legacyFiles = @('OniResourceBalance.dll', 'mod.yaml', 'mod_info.yaml', 'README.md', 'setup.cmd', 'setup.ps1')
-$licensedFiles = $legacyFiles + @('LICENSE', 'NOTICE.md')
-$packageFiles = $licensedFiles + @('build-info.json')
+$files = @('OniResourceBalance.dll', 'mod.yaml', 'mod_info.yaml', 'build-info.json',
+    'README.md', 'LICENSE', 'NOTICE.md', 'setup.cmd', 'setup.ps1')
 $archivePath = (Resolve-Path -LiteralPath $Archive).ProviderPath
 if (!$PackageDirectory) {
-    $packageRoot = Join-Path $PSScriptRoot 'dist/local-package'
-    $null = [IO.Directory]::CreateDirectory($packageRoot)
-    $PackageDirectory = Join-Path $packageRoot 'OniResourceBalance'
+    $PackageDirectory = Join-Path $PSScriptRoot 'dist/local-package/OniResourceBalance'
 }
-$package = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PackageDirectory)
-$package = [IO.Path]::TrimEndingDirectorySeparator($package)
-$parent = Get-Item -LiteralPath ([IO.Path]::GetDirectoryName($package))
-if (!$parent.PSIsContainer -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-    (Join-Path $parent.FullName ([IO.Path]::GetFileName($package))) -ne $package) {
-    throw "无效的发布路径 $package"
+$package = [IO.Path]::TrimEndingDirectorySeparator(
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PackageDirectory))
+$parent = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($package))
+if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw "安装包解压路径无效 $package"
 }
 
-function Remove-PackageCopy([string] $Directory) {
-    foreach ($name in $packageFiles) {
-        [IO.File]::Delete((Join-Path $Directory $name))
-    }
-    [IO.Directory]::Delete($Directory)
-}
-
-$publishLock = [Threading.Mutex]::new($false, 'Local\OniResourceBalancePublish')
-$lockHeld = $false
 $staging = $null
 try {
-    try {
-        $lockHeld = $publishLock.WaitOne()
-    } catch [Threading.AbandonedMutexException] {
-        $lockHeld = $true
-    }
-
-    $previous = Get-Item -LiteralPath $package -Force -ErrorAction SilentlyContinue
-    if ($previous -and ($previous.FullName -ne $package -or !$previous.PSIsContainer -or
-        ($previous.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
-        throw "发布路径已被其他对象占用 $package"
-    }
-    $existing = @()
-    if ($previous) {
-        $existing = @(Get-ChildItem -LiteralPath $package -Force)
-        $unexpected = $existing | Where-Object {
-            $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $_.Name -cnotin $packageFiles
-        }
-        $manifest = Join-Path $package 'mod.yaml'
-        if ($unexpected -or ($existing.Count -ne 0 -and
-            (![IO.File]::Exists($manifest) -or [IO.File]::ReadAllText($manifest) -cnotmatch '(?m)^\s*staticID:\s*OniResourceBalance\s*$'))) {
-            throw "发布目录中有其他文件 $package"
-        }
-    }
-
     $zip = [IO.Compression.ZipFile]::OpenRead($archivePath)
     try {
-        if ($zip.Entries.Count -eq $packageFiles.Count) {
-            $archiveFiles = $packageFiles
-        } elseif ($zip.Entries.Count -eq $licensedFiles.Count) {
-            $archiveFiles = $licensedFiles
-        } elseif ($zip.Entries.Count -eq $legacyFiles.Count) {
-            $archiveFiles = $legacyFiles
-        } else {
-            throw '安装包文件数量不符。'
-        }
-        $staging = (New-Item -ItemType Directory -Path (Join-Path $parent.FullName ('.OniResourceBalance-' + [Guid]::NewGuid().ToString('N')))).FullName
-        if ([IO.Path]::GetDirectoryName($staging) -ne $parent.FullName) {
-            $staging = $null
-            throw '安装包暂存路径不在发布目录旁。'
-        }
-        foreach ($name in $archiveFiles) {
+        if ($zip.Entries.Count -ne $files.Count) { throw '安装包文件数量不符。' }
+        $temp = Join-Path $parent.FullName ('.OniResourceBalance-' + [Guid]::NewGuid().ToString('N'))
+        $staging = (New-Item -Path $temp -ItemType Directory).FullName
+        foreach ($name in $files) {
             $entry = $zip.GetEntry("OniResourceBalance/$name")
-            if ($null -eq $entry -or $entry.Length -eq 0) {
-                throw "安装包缺少文件 $name"
-            }
+            if (!$entry -or !$entry.Length) { throw "安装包缺少文件 $name" }
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $staging $name))
         }
     } finally {
         $zip.Dispose()
     }
-    if ([IO.File]::ReadAllText((Join-Path $staging 'mod.yaml')) -cnotmatch '(?m)^\s*staticID:\s*OniResourceBalance\s*$') {
-        throw '安装包的模组 ID 不符。'
+
+    if (Test-Path -LiteralPath $package) {
+        $existing = Get-Item -LiteralPath $package -Force
+        if (!$existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "无法使用解压目录 $package"
+        }
+        foreach ($name in $files) {
+            $file = Get-Item -LiteralPath (Join-Path $package $name) -Force
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                (Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath (Join-Path $staging $name)).Hash) {
+                throw "解压目录已有其他文件，请用 -PackageDirectory 指定新目录。"
+            }
+        }
+    } else {
+        [IO.Directory]::Move($staging, $package)
+        $staging = $null
     }
 
-    $unchanged = $existing.Count -eq $archiveFiles.Count
-    foreach ($file in $existing) {
-        $replacement = Join-Path $staging $file.Name
-        if (![IO.File]::Exists($replacement) -or
-            (Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $replacement).Hash) {
-            $unchanged = $false
-            break
-        }
-    }
-    if (!$unchanged) {
-        $backup = $null
-        if ($previous) {
-            $backup = $staging + '-previous'
-            if ([IO.Path]::GetDirectoryName($backup) -ne $parent.FullName) {
-                throw '旧安装包的暂存路径不在发布目录旁。'
-            }
-            [IO.Directory]::Move($package, $backup)
-        }
-        try {
-            [IO.Directory]::Move($staging, $package)
-            $staging = $null
-        } catch {
-            if ($backup -and ![IO.Directory]::Exists($package)) {
-                [IO.Directory]::Move($backup, $package)
-            }
-            throw
-        }
-        if ($backup) {
-            try {
-                Remove-PackageCopy $backup
-            } catch {
-                Write-Warning "旧安装包暂存目录清理失败 $backup"
-            }
-        }
-    }
-    Write-Host "安装包已解压并校验 $package"
-
-    $installArgs = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-        (Join-Path $PSScriptRoot 'packaging/setup.ps1'), '-PackageDirectory', $package)
-    if ($GameUserDirectory) {
-        $installArgs += @('-GameUserDirectory', $GameUserDirectory)
-    }
-    if ($AllowReplacement) {
-        $installArgs += '-AllowReplacement'
-    }
-    & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') @installArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "模组初始化失败，退出码 $LASTEXITCODE。"
-    }
+    # Validate the package with the repository's installer, without executing scripts from the ZIP.
+    & (Join-Path $PSScriptRoot 'packaging/setup.ps1') -PackageDirectory $package -GameUserDirectory $GameUserDirectory
+    if (!$?) { throw '模组安装未完成。' }
 } finally {
-    try {
-        if ($staging) {
-            Remove-PackageCopy $staging
-        }
-    } finally {
-        if ($lockHeld) {
-            $publishLock.ReleaseMutex()
-        }
-        $publishLock.Dispose()
+    if ($staging) {
+        foreach ($name in $files) { [IO.File]::Delete((Join-Path $staging $name)) }
+        [IO.Directory]::Delete($staging)
     }
 }

@@ -4,11 +4,11 @@
 
 ## 安装
 
-1. 在 Windows 上解压整个包，退出游戏。
-2. 首次安装请双击 `setup.cmd`。如果此前安装过 3.7.0 等开发版，或装有同名的旧版 1.0.0，请先核对包内 `build-info.json` 的源码摘要。在解压后的 `OniResourceBalance` 文件夹打开 PowerShell，运行 `.\setup.cmd -AllowReplacement`。安装器会先备份原目录。
-3. 启动游戏，在「模组」中确认「缺氧资源分析」已启用。更新后沿用原存档与各星球追踪设置。
+1. 退出游戏，完整解压安装包。
+2. 在 Windows 上打开 `OniResourceBalance` 文件夹，双击 `setup.cmd`。
+3. 看到「已安装并启用」后启动游戏，在右侧资源栏点「收支」。
 
-也可以把整个 `OniResourceBalance` 文件夹放入游戏用户目录的 `mods/Local`，再在主菜单启用。请避免同时启用两个副本。若需恢复安装前的版本，退出游戏，将当前版本移出 `Local`，再把 `mods` 下对应的备份目录恢复为 `Local/OniResourceBalance`。
+其他平台可将 `OniResourceBalance` 文件夹放入游戏用户目录的 `mods/Local`，再从主菜单启用。
 
 ## 从哪里开始
 

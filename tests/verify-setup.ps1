@@ -1,29 +1,25 @@
 #requires -Version 7.4
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [string] $Archive,
-    [string] $PreviousArchive,
-    [switch] $AllowReplacement
+    [Parameter(Mandatory)] [string] $Archive
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 $run = Join-Path $repo ('dist/setup-regression-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($run)
-$windowsPowerShell = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+
 $extracted = Join-Path $run '安装包 [测试]'
 Expand-Archive -LiteralPath $Archive -DestinationPath $extracted
 $package = Join-Path $extracted 'OniResourceBalance'
 
-function Run-Launcher([string] $GameData, [string] $LogName, [switch] $Replace) {
-    $extra = @()
-    if ($Replace) { $extra += '-AllowReplacement' }
+function Run-Launcher([string] $GameData, [string] $LogName, [int] $ExpectedExit = 0) {
     # Match opening setup.cmd without a package path, from a different working directory.
     Push-Location -LiteralPath $run
     try {
-        '' | & (Join-Path $package 'setup.cmd') -GameUserDirectory $GameData @extra |
+        '' | & (Join-Path $package 'setup.cmd') -GameUserDirectory $GameData |
             Tee-Object -FilePath (Join-Path $run "$LogName.txt") | Out-Host
-        if ($LASTEXITCODE -ne 0) {
+        if ($LASTEXITCODE -ne $ExpectedExit) {
             throw "setup.cmd exited with $LASTEXITCODE in $LogName."
         }
     } finally {
@@ -59,53 +55,39 @@ $freshHash = (Get-FileHash -LiteralPath $freshSettings).Hash
 Run-Launcher $fresh 'repeat'
 Assert-Installed $fresh
 if ($freshHash -cne (Get-FileHash -LiteralPath $freshSettings).Hash -or
-    @(Get-ChildItem -LiteralPath $freshMods -File -Filter '*.bak').Count -ne 0 -or
-    @(Get-ChildItem -LiteralPath $freshMods -Directory -Filter 'OniResourceBalance-*-backup-*').Count -ne 0) {
+    @(Get-ChildItem -LiteralPath $freshMods -File -Filter '*.bak').Count -ne 0) {
     throw 'Repeating installation rewrote the existing registration or made an unnecessary backup.'
 }
 
-if ($PreviousArchive) {
-    $previousExtracted = Join-Path $run '旧安装包 [测试]'
-    Expand-Archive -LiteralPath $PreviousArchive -DestinationPath $previousExtracted
-    $previous = Join-Path $previousExtracted 'OniResourceBalance'
-    $upgrade = Join-Path $run '升级档案 [测试]'
-    & $windowsPowerShell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $previous 'setup.ps1') `
-        -GameUserDirectory $upgrade -PackageDirectory $previous | Tee-Object -FilePath (Join-Path $run 'previous.txt') | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        throw "The older fixture did not install. Exit code $LASTEXITCODE."
-    }
-
-    $upgradeMods = Join-Path $upgrade 'mods'
-    $configPath = Join-Path $upgradeMods 'mods.json'
-    $settings = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
-    $settings.mods[0].enabled = $false
-    $settings.mods += [pscustomobject]@{ label = [pscustomobject]@{ id = 'UnrelatedMod'; distribution_platform = 1 }; enabled = $false }
-    ConvertTo-Json -InputObject $settings -Depth 12 | Set-Content -LiteralPath $configPath -Encoding utf8
-    $oldConfigHash = (Get-FileHash -LiteralPath $configPath).Hash
-    if ($AllowReplacement) {
-        $before = Join-Path $upgradeMods 'Local/OniResourceBalance/OniResourceBalance.dll'
-        $digest = (Get-FileHash -LiteralPath $before).Hash
-        '' | & (Join-Path $package 'setup.cmd') -GameUserDirectory $upgrade 2>&1 |
-            Out-File -LiteralPath (Join-Path $run 'blocked.txt')
-        if ($LASTEXITCODE -eq 0 -or (Get-FileHash -LiteralPath $before).Hash -cne $digest -or
-            (Get-FileHash -LiteralPath $configPath).Hash -cne $oldConfigHash -or
-            !(Select-String -LiteralPath (Join-Path $run 'blocked.txt') -SimpleMatch 'AllowReplacement' -Quiet)) {
-            throw 'A downgrade must be refused before changing the installed mod or its settings.'
-        }
-    }
-    Run-Launcher $upgrade 'upgrade' -Replace:$AllowReplacement
-    Assert-Installed $upgrade
-    $backups = @(Get-ChildItem -LiteralPath $upgradeMods -Directory -Filter 'OniResourceBalance-*-backup-*')
-    $settingsBackups = @(Get-ChildItem -LiteralPath $upgradeMods -File -Filter 'mods.json.OniResourceBalance-*.bak')
-    $reopened = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
-    if ($backups.Count -ne 1 -or $settingsBackups.Count -ne 1 -or
-        (Get-FileHash -LiteralPath (Join-Path $backups[0].FullName 'build-info.json')).Hash -cne
-            (Get-FileHash -LiteralPath (Join-Path $previous 'build-info.json')).Hash -or
-        (Get-FileHash -LiteralPath $settingsBackups[0].FullName).Hash -cne $oldConfigHash -or
-        @($reopened.mods | Where-Object { $_.label.id -ceq 'UnrelatedMod' -and $_.enabled -eq $false }).Count -ne 1) {
-        throw 'Upgrade lost the previous payload, configuration backup, or unrelated registration.'
-    }
+$settings = Get-Content -LiteralPath $freshSettings -Raw | ConvertFrom-Json
+$settings.mods[0].enabled = $false
+$settings.mods[0].enabledForDlc = @()
+$settings.mods += [pscustomobject]@{ label = [pscustomobject]@{ id = 'UnrelatedMod'; distribution_platform = 1 }; enabled = $false }
+ConvertTo-Json -InputObject $settings -Depth 12 | Set-Content -LiteralPath $freshSettings -Encoding utf8
+$before = (Get-FileHash -LiteralPath $freshSettings).Hash
+Run-Launcher $fresh 'enable'
+Assert-Installed $fresh
+$backups = @(Get-ChildItem -LiteralPath $freshMods -File -Filter 'mods.json.OniResourceBalance-*.bak')
+$reopened = Get-Content -LiteralPath $freshSettings -Raw | ConvertFrom-Json
+if ($backups.Count -ne 1 -or (Get-FileHash -LiteralPath $backups[0].FullName).Hash -ne $before -or
+    @($reopened.mods | Where-Object { $_.label.id -ceq 'UnrelatedMod' -and $_.enabled -eq $false }).Count -ne 1) {
+    throw 'Enabling the mod changed another registration or lost the settings backup.'
 }
 
+$occupied = Join-Path $run '非空目录'
+$target = Join-Path $occupied 'mods/Local/OniResourceBalance'
+[void][IO.Directory]::CreateDirectory($target)
+$marker = Join-Path $target 'mod_info.yaml'
+[IO.File]::WriteAllText($marker, 'version: 0.1.0')
+Run-Launcher $occupied 'occupied' 1
+if ([IO.File]::ReadAllText($marker) -cne 'version: 0.1.0' -or
+    @(Get-ChildItem -LiteralPath $target -Force).Count -ne 1 -or (Test-Path -LiteralPath (Join-Path $occupied 'mods/mods.json'))) {
+    throw 'Installer modified an occupied destination.'
+}
+
+$invalid = Join-Path $run '不完整的安装包'
+[IO.File]::AppendAllText((Join-Path $package 'mod.yaml'), "# invalid")
+Run-Launcher $invalid 'invalid' 1
+if (Test-Path -LiteralPath $invalid) { throw 'A corrupted payload reached the game directory.' }
 Write-Host '安装和启用回归通过。'
 Get-Item -LiteralPath $run

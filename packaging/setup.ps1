@@ -2,8 +2,7 @@
 [CmdletBinding()]
 param(
     [string] $GameUserDirectory,
-    [string] $PackageDirectory,
-    [switch] $AllowReplacement
+    [string] $PackageDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,25 +32,11 @@ function Test-Payload([string] $Directory, [hashtable] $Hashes) {
     return $true
 }
 
-function Get-PayloadVersion([string] $Directory) {
-    $manifest = Join-Path $Directory 'mod.yaml'
-    $metadata = Join-Path $Directory 'mod_info.yaml'
-    if (![IO.File]::Exists($manifest) -or ![IO.File]::Exists($metadata)) {
-        return $null
-    }
-    if ([IO.File]::ReadAllText($manifest) -cnotmatch ('(?m)^\s*staticID:\s*' + [regex]::Escape($modId) + '\s*$')) {
-        return $null
-    }
-    if ([IO.File]::ReadAllText($metadata) -match '(?m)^\s*version:\s*([0-9]+\.[0-9]+\.[0-9]+)\s*$') {
-        return [Version]$Matches[1]
-    }
-    return $null
-}
-
 function Wait-ForGameExit {
     $notified = $false
     while ($true) {
-        $games = [Diagnostics.Process]::GetProcessesByName('OxygenNotIncluded')
+        $games = @([Diagnostics.Process]::GetProcessesByName('OxygenNotIncluded')) +
+            @([Diagnostics.Process]::GetProcessesByName('OniMoono'))
         if ($games.Count -eq 0) {
             return
         }
@@ -193,27 +178,23 @@ try {
         }
         $hashes[$name] = Get-FileDigest $file
     }
-    $packageVersion = Get-PayloadVersion $source
-    if (!$packageVersion) {
+    $receiptPath = Join-Path $source 'build-info.json'
+    $receipt = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($receiptPath))
+    if ($receipt.schema -ne 1 -or $receipt.sourceHash -notmatch '^[0-9A-F]{64}$' -or $receipt.validationSourceHash) {
+        throw '构建记录无效，或此 DLL 用于回归验证。'
+    }
+    foreach ($name in $payload) {
+        if ($receipt.payload.PSObject.Properties[$name].Value -ne $hashes[$name].Replace('-', '')) {
+            throw "安装包内容与构建记录不一致 $name"
+        }
+    }
+    if ([IO.File]::ReadAllText((Join-Path $source 'mod.yaml')) -cnotmatch '(?m)^\s*staticID:\s*OniResourceBalance\s*$' -or
+        [IO.File]::ReadAllText((Join-Path $source 'mod_info.yaml')) -notmatch '(?m)^\s*version:\s*(\d+\.\d+\.\d+)\s*$' -or
+        $Matches[1] -cne $receipt.version) {
         throw '安装包的模组 ID 或版本无效。'
     }
-    $receiptPath = Join-Path $source 'build-info.json'
-    if (Test-Path -LiteralPath $receiptPath) {
-        $receipt = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($receiptPath))
-        if ($receipt.schema -ne 1 -or $receipt.version -cne $packageVersion.ToString() -or
-            $receipt.sourceHash -notmatch '^[0-9A-F]{64}$' -or $receipt.validationSourceHash) {
-            throw '构建记录无效，或此 DLL 用于回归验证。'
-        }
-        foreach ($name in $payload) {
-            if ($receipt.payload.PSObject.Properties[$name].Value -ne $hashes[$name].Replace('-', '')) {
-                throw "安装包内容与构建记录不一致 $name"
-            }
-        }
-        $payload += 'build-info.json'
-        $hashes['build-info.json'] = Get-FileDigest $receiptPath
-        $target = if ($receipt.gameBuild) { " · 游戏构建 $($receipt.gameBuild)" } else { '' }
-        Write-Host "模组 $packageVersion · 源码 $($receipt.sourceHash.Substring(0, 12))$target"
-    }
+    $payload += 'build-info.json'
+    $hashes['build-info.json'] = Get-FileDigest $receiptPath
 
     if (!$GameUserDirectory) {
         $documents = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
@@ -234,25 +215,19 @@ try {
     }
     Wait-ForGameExit
 
-    $hasInstalledFiles = Test-Path -LiteralPath $destination
-    if ($hasInstalledFiles -and (Test-Payload $destination $hashes)) {
-        Write-Host "安装包文件已在 $destination"
-    } else {
-        $backupDirectory = $null
-        if ($hasInstalledFiles) {
-            $installed = Get-Item -LiteralPath $destination
-            if (!$installed.PSIsContainer -or ($installed.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw "目标路径已有不同的模组文件，请检查 $destination"
+    foreach ($folder in $mods, $local, $destination) {
+        if (Test-Path -LiteralPath $folder) {
+            $item = Get-Item -LiteralPath $folder -Force
+            if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "安装路径不是普通目录 $folder"
             }
-            $installedVersion = Get-PayloadVersion $destination
-            if (!$installedVersion) {
-                throw "目标路径已有不同的模组文件，请检查 $destination"
-            }
-            if ($installedVersion -ge $packageVersion -and !$AllowReplacement) {
-                throw "已安装 $installedVersion，来包为 $packageVersion，构建内容不同。请用更新版本，或为有意回退或替换传入 -AllowReplacement。"
-            }
-            $backupDirectory = Join-Path $mods ("$modId-$installedVersion-backup-" + [Guid]::NewGuid().ToString('N'))
         }
+    }
+    if (Test-Path -LiteralPath $destination) {
+        if (!(Test-Payload $destination $hashes)) {
+            throw "目标目录已有其他内容，未覆盖任何文件。请检查 $destination"
+        }
+    } else {
         $null = [IO.Directory]::CreateDirectory($local)
         # Stage outside Local so the game only discovers the complete installation.
         $staging = Join-Path $mods (".$modId-setup-" + [Guid]::NewGuid().ToString('N'))
@@ -264,32 +239,8 @@ try {
             throw '模组文件校验失败。'
         }
 
-        $staging = (Resolve-Path -LiteralPath $staging).ProviderPath
-        $local = (Resolve-Path -LiteralPath $local).ProviderPath
-        $destination = Join-Path $local $modId
-        if ([IO.Path]::GetDirectoryName($staging) -ne $mods -or [IO.Path]::GetDirectoryName($local) -ne $mods -or
-            [IO.Path]::GetDirectoryName($destination) -ne $local) {
-            throw "安装路径不在预期的模组目录下 $mods"
-        }
-        if ($backupDirectory) {
-            $previous = (Resolve-Path -LiteralPath $destination).ProviderPath
-            if ([IO.Path]::GetDirectoryName($previous) -ne $local -or [IO.Path]::GetDirectoryName($backupDirectory) -ne $mods) {
-                throw "旧版目录不在预期的模组目录下 $local"
-            }
-            [IO.Directory]::Move($previous, $backupDirectory)
-            Write-Host "原模组已备份到 $backupDirectory"
-        }
-        try {
-            [IO.Directory]::Move($staging, $destination)
-            $staging = $null
-        } catch {
-            if ($backupDirectory -and !(Test-Path -LiteralPath $destination)) {
-                [IO.Directory]::Move($backupDirectory, $destination)
-            }
-            if (!(Test-Payload $destination $hashes)) {
-                throw
-            }
-        }
+        [IO.Directory]::Move($staging, $destination)
+        $staging = $null
         Write-Host "模组文件已放在 $destination"
     }
 
